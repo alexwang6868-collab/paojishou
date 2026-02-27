@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小小追击手</title>
+  <style>
+    html, body { margin:0; padding:0; background:#121726; color:#fff; font-family: "PingFang SC", "Microsoft YaHei", sans-serif; }
+    #game-wrap { display:flex; justify-content:center; align-items:center; height:100vh; }
+    canvas { border:2px solid #2b3550; border-radius:8px; box-shadow: 0 12px 24px rgba(0,0,0,.35); }
+  </style>
+</head>
+<body>
+  <div id="game-wrap"></div>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.70.0/dist/phaser.min.js"></script>
+  <script>
+    const GAME_WIDTH = 420;
+    const GAME_HEIGHT = 740;
+    const ENEMY_PER_WAVE = 12;
+
+    class MainScene extends Phaser.Scene {
+      constructor() {
+        super('MainScene');
+      }
+
+      create() {
+        this.wave = 1;
+        this.killsInWave = 0;
+        this.coins = 0;
+        this.health = 100;
+        this.weaponIndex = 0;
+        this.enemyCount = 0;
+        this.pendingBoss = false;
+
+        this.weaponDefs = [
+          { name: '手枪', cost: 100, damage: 12, cooldown: 260, spread: 0, pellets: 1, speed: 600, pierce: 0, color: 0xfefefe },
+          { name: '机枪', cost: 200, damage: 6, cooldown: 95, spread: 12, pellets: 1, speed: 580, pierce: 0, color: 0xffd166 },
+          { name: '狙击枪', cost: 300, damage: 34, cooldown: 740, spread: 2, pellets: 1, speed: 860, pierce: 1, color: 0x7bdff2 },
+          { name: '冰冻弹', cost: 450, damage: 10, cooldown: 300, spread: 10, pellets: 2, speed: 600, pierce: 0, color: 0x8ecae6, freeze: 1100 },
+          { name: '爆炸弹', cost: 520, damage: 20, cooldown: 420, spread: 8, pellets: 1, speed: 520, pierce: 0, color: 0xff595e, blast: 60 }
+        ];
+
+        this.physics.world.setBounds(0, 0, GAME_WIDTH, GAME_HEIGHT);
+
+        this.drawBackground();
+        this.createPlayer();
+        this.createGroups();
+        this.createUi();
+        this.bindInput();
+        this.addObstacles();
+
+        this.enemyTimer = this.time.addEvent({ delay: 920, loop: true, callback: this.spawnEnemy, callbackScope: this });
+        this.bossTimer = this.time.addEvent({ delay: 2500, loop: true, callback: this.trySpawnBoss, callbackScope: this });
+
+        this.physics.add.overlap(this.bullets, this.enemies, this.hitEnemy, null, this);
+        this.physics.add.overlap(this.enemyBullets, this.player, this.hitPlayer, null, this);
+        this.physics.add.collider(this.bullets, this.obstacles, this.bounceBullet, null, this);
+        this.physics.add.collider(this.enemies, this.player, this.enemyReachBase, null, this);
+      }
+
+      drawBackground() {
+        const g = this.add.graphics();
+        g.fillGradientStyle(0x172033, 0x172033, 0x2f3f66, 0x2f3f66, 1);
+        g.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+        g.fillStyle(0x1f2a44, 1);
+        g.fillRect(0, GAME_HEIGHT - 90, GAME_WIDTH, 90);
+      }
+
+      createPlayer() {
+        this.player = this.physics.add.sprite(GAME_WIDTH / 2, GAME_HEIGHT - 54, null);
+        this.player.body.setSize(26, 26);
+        this.player.setImmovable(true);
+
+        const p = this.add.graphics();
+        p.fillStyle(0x5dfdcb, 1);
+        p.fillRoundedRect(this.player.x - 15, this.player.y - 13, 30, 30, 8);
+        p.lineStyle(3, 0x0b1b30, 1);
+        p.strokeRoundedRect(this.player.x - 15, this.player.y - 13, 30, 30, 8);
+      }
+
+      createGroups() {
+        this.bullets = this.physics.add.group({ allowGravity: false, maxSize: 200 });
+        this.enemies = this.physics.add.group({ allowGravity: false, maxSize: 120 });
+        this.enemyBullets = this.physics.add.group({ allowGravity: false, maxSize: 120 });
+        this.obstacles = this.physics.add.staticGroup();
+      }
+
+      createUi() {
+        this.waveText = this.add.text(12, 10, '', { fontSize: '18px', color: '#f9fafc' });
+        this.coinText = this.add.text(12, 34, '', { fontSize: '18px', color: '#ffd166' });
+        this.weaponText = this.add.text(12, GAME_HEIGHT - 70, '', { fontSize: '17px', color: '#91f6c8' });
+        this.tipText = this.add.text(GAME_WIDTH - 8, GAME_HEIGHT - 70, '点击射击 | W切枪 | U升级', { fontSize: '13px', color: '#c8d8ff' }).setOrigin(1, 0);
+        this.hpBarBg = this.add.rectangle(GAME_WIDTH - 140, 20, 100, 12, 0x23304f).setOrigin(0, .5);
+        this.hpBar = this.add.rectangle(GAME_WIDTH - 140, 20, 100, 12, 0x5dfdcb).setOrigin(0, .5);
+        this.updateUi();
+      }
+
+      bindInput() {
+        this.lastShot = 0;
+        this.input.on('pointerdown', pointer => this.fire(pointer));
+        this.input.on('pointermove', pointer => {
+          if (pointer.isDown) this.fire(pointer);
+        });
+
+        this.input.keyboard.on('keydown-W', () => {
+          this.weaponIndex = (this.weaponIndex + 1) % this.weaponDefs.length;
+          this.updateUi();
+        });
+
+        this.input.keyboard.on('keydown-U', () => this.upgradeWeapon());
+      }
+
+      addObstacles() {
+        const blocks = [
+          { x: 110, y: 470, w: 58, h: 18 },
+          { x: 300, y: 430, w: 70, h: 18 },
+          { x: 210, y: 510, w: 46, h: 18 }
+        ];
+        blocks.forEach(block => {
+          const rect = this.add.rectangle(block.x, block.y, block.w, block.h, 0x6f7ea8);
+          this.physics.add.existing(rect, true);
+          this.obstacles.add(rect);
+        });
+      }
+
+      currentWeapon() {
+        return this.weaponDefs[this.weaponIndex];
+      }
+
+      fire(pointer) {
+        const weapon = this.currentWeapon();
+        if (this.time.now < this.lastShot + weapon.cooldown) return;
+        this.lastShot = this.time.now;
+
+        const fromX = this.player.x;
+        const fromY = this.player.y - 16;
+        const aimAngle = Phaser.Math.Angle.Between(fromX, fromY, pointer.worldX, pointer.worldY);
+
+        for (let i = 0; i < weapon.pellets; i++) {
+          const bullet = this.bullets.create(fromX, fromY, null);
+          if (!bullet) continue;
+
+          const spreadOffset = Phaser.Math.DegToRad(Phaser.Math.FloatBetween(-weapon.spread, weapon.spread));
+          const angle = aimAngle + spreadOffset;
+          bullet.damage = weapon.damage;
+          bullet.pierceLeft = weapon.pierce;
+          bullet.freeze = weapon.freeze || 0;
+          bullet.blast = weapon.blast || 0;
+          bullet.setCircle(4);
+          bullet.setBounce(1, 1);
+          bullet.setCollideWorldBounds(true);
+          bullet.body.onWorldBounds = true;
+          bullet.setVelocity(Math.cos(angle) * weapon.speed, Math.sin(angle) * weapon.speed);
+
+          const t = this.add.circle(bullet.x, bullet.y, 4, weapon.color);
+          bullet.visual = t;
+        }
+      }
+
+      spawnEnemy() {
+        if (this.enemyCount >= ENEMY_PER_WAVE) return;
+
+        const isElite = this.wave >= 11 && Math.random() < 0.28;
+        const hp = isElite ? 34 + this.wave * 2 : 14 + this.wave;
+        const speed = Math.min(65 + this.wave * 3 + (isElite ? 18 : 0), 185);
+        const enemy = this.enemies.create(Phaser.Math.Between(30, GAME_WIDTH - 30), -20, null);
+        if (!enemy) return;
+
+        enemy.hp = hp;
+        enemy.isElite = isElite;
+        enemy.bounty = isElite ? 22 : 9;
+        enemy.setCircle(isElite ? 13 : 10);
+
+        const dirX = Phaser.Math.FloatBetween(-0.7, 0.7);
+        enemy.setVelocity(dirX * speed, speed);
+
+        enemy.visual = this.add.circle(enemy.x, enemy.y, isElite ? 14 : 11, isElite ? 0xff9f1c : 0xf15bb5);
+        this.enemyCount += 1;
+      }
+
+      trySpawnBoss() {
+        if (this.enemyCount < ENEMY_PER_WAVE || this.pendingBoss || this.wave < 21) return;
+        this.pendingBoss = true;
+
+        const boss = this.enemies.create(GAME_WIDTH / 2, -40, null);
+        boss.hp = 240 + this.wave * 6;
+        boss.isBoss = true;
+        boss.bounty = 180;
+        boss.setCircle(22);
+        boss.setVelocity(0, 42);
+        boss.visual = this.add.circle(boss.x, boss.y, 24, 0xff006e);
+
+        boss.skillTimer = this.time.addEvent({
+          delay: 1700,
+          callback: () => {
+            if (!boss.active) return;
+            for (let i = 0; i < 5; i++) {
+              const b = this.enemyBullets.create(boss.x, boss.y, null);
+              b.setCircle(5);
+              const angle = Phaser.Math.DegToRad(-90 + i * 22 - 44);
+              b.setVelocity(Math.cos(angle) * 250, Math.sin(angle) * 250);
+              b.visual = this.add.circle(b.x, b.y, 5, 0xffcad4);
+            }
+          },
+          loop: true
+        });
+      }
+
+      hitEnemy(bullet, enemy) {
+        enemy.hp -= bullet.damage;
+
+        if (bullet.blast) {
+          this.enemies.getChildren().forEach(target => {
+            if (!target.active || target === enemy) return;
+            const d = Phaser.Math.Distance.Between(enemy.x, enemy.y, target.x, target.y);
+            if (d <= bullet.blast) target.hp -= bullet.damage * 0.6;
+          });
+        }
+
+        if (bullet.freeze) {
+          enemy.setTint(0x7bdff2);
+          const ox = enemy.body.velocity.x;
+          const oy = enemy.body.velocity.y;
+          enemy.setVelocity(ox * 0.35, oy * 0.35);
+          this.time.delayedCall(bullet.freeze, () => {
+            if (!enemy.active) return;
+            enemy.clearTint();
+            enemy.setVelocity(ox, oy);
+          });
+        }
+
+        if (bullet.pierceLeft > 0) {
+          bullet.pierceLeft -= 1;
+        } else {
+          this.destroyBullet(bullet);
+        }
+
+        if (enemy.hp <= 0) {
+          this.coins += enemy.bounty;
+          this.killsInWave += 1;
+          if (enemy.isBoss) {
+            this.pendingBoss = false;
+            enemy.skillTimer?.remove(false);
+          }
+          this.explode(enemy.x, enemy.y, enemy.isBoss ? 0xff006e : 0xf15bb5);
+          this.destroyEnemy(enemy);
+          this.updateWaveProgress();
+        }
+
+        this.updateUi();
+      }
+
+      hitPlayer(player, enemyBullet) {
+        this.health -= 8;
+        this.destroyEnemyBullet(enemyBullet);
+        this.updateUi();
+        if (this.health <= 0) this.gameOver();
+      }
+
+      enemyReachBase(enemy) {
+        this.health -= enemy.isBoss ? 24 : 10;
+        if (enemy.isBoss) enemy.skillTimer?.remove(false);
+        this.destroyEnemy(enemy);
+        this.updateUi();
+        if (this.health <= 0) this.gameOver();
+      }
+
+      bounceBullet(bullet) {
+        bullet.damage *= 0.88;
+        if (bullet.damage < 3) this.destroyBullet(bullet);
+      }
+
+      updateWaveProgress() {
+        const needed = ENEMY_PER_WAVE + (this.wave >= 21 ? 1 : 0);
+        if (this.killsInWave >= needed) {
+          this.wave += 1;
+          this.enemyCount = 0;
+          this.killsInWave = 0;
+          this.pendingBoss = false;
+          this.time.delayedCall(500, () => this.showWaveBanner());
+        }
+      }
+
+      showWaveBanner() {
+        const text = this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2, `第 ${this.wave} 波`, {
+          fontSize: '34px', color: '#ffffff', stroke: '#1f2a44', strokeThickness: 6
+        }).setOrigin(0.5);
+
+        this.tweens.add({
+          targets: text,
+          alpha: 0,
+          y: text.y - 40,
+          duration: 900,
+          onComplete: () => text.destroy()
+        });
+      }
+
+      upgradeWeapon() {
+        const weapon = this.currentWeapon();
+        if (this.coins < weapon.cost) return;
+        this.coins -= weapon.cost;
+
+        weapon.damage += 2;
+        weapon.cooldown = Math.max(weapon.cooldown - 12, 70);
+        if (weapon.pellets < 3 && weapon.damage % 4 === 0) weapon.pellets += 1;
+        if (weapon.pierce < 2 && weapon.name === '狙击枪') weapon.pierce += 1;
+        this.updateUi();
+      }
+
+      explode(x, y, color) {
+        const c = this.add.circle(x, y, 6, color, 0.85);
+        this.tweens.add({ targets: c, radius: 30, alpha: 0, duration: 220, onComplete: () => c.destroy() });
+      }
+
+      destroyBullet(b) {
+        b.visual?.destroy();
+        b.destroy();
+      }
+
+      destroyEnemy(e) {
+        e.visual?.destroy();
+        e.destroy();
+      }
+
+      destroyEnemyBullet(e) {
+        e.visual?.destroy();
+        e.destroy();
+      }
+
+      gameOver() {
+        this.enemyTimer.remove(false);
+        this.bossTimer.remove(false);
+        this.scene.pause();
+        this.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT / 2, 280, 180, 0x000000, 0.7).setStrokeStyle(2, 0xff6b6b);
+        this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 24, '防线失守', { fontSize: '34px', color: '#ff6b6b' }).setOrigin(0.5);
+        this.add.text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 18, `生存波次: ${this.wave}\n金币: ${this.coins}`, { fontSize: '20px', align: 'center' }).setOrigin(0.5);
+      }
+
+      updateUi() {
+        const weapon = this.currentWeapon();
+        this.waveText.setText(`波次: ${this.wave} | 剩余: ${Math.max(0, ENEMY_PER_WAVE - this.killsInWave)}`);
+        this.coinText.setText(`金币: ${this.coins}`);
+        this.weaponText.setText(`当前武器: ${weapon.name} (伤害${weapon.damage} | 升级${weapon.cost})`);
+        this.hpBar.width = Math.max(0, this.health) * 1;
+      }
+
+      update() {
+        this.bullets.getChildren().forEach(b => {
+          if (!b.active) return;
+          b.visual?.setPosition(b.x, b.y);
+          if (b.y < -40 || b.y > GAME_HEIGHT + 40 || b.x < -40 || b.x > GAME_WIDTH + 40) this.destroyBullet(b);
+        });
+
+        this.enemies.getChildren().forEach(e => {
+          if (!e.active) return;
+          e.visual?.setPosition(e.x, e.y);
+          if (e.y > GAME_HEIGHT + 50) this.destroyEnemy(e);
+        });
+
+        this.enemyBullets.getChildren().forEach(b => {
+          if (!b.active) return;
+          b.visual?.setPosition(b.x, b.y);
+          if (b.y > GAME_HEIGHT + 20 || b.x < -20 || b.x > GAME_WIDTH + 20) this.destroyEnemyBullet(b);
+        });
+      }
+    }
+
+    const config = {
+      type: Phaser.AUTO,
+      parent: 'game-wrap',
+      width: GAME_WIDTH,
+      height: GAME_HEIGHT,
+      physics: {
+        default: 'arcade',
+        arcade: { gravity: { y: 0 }, debug: false }
+      },
+      scene: [MainScene]
+    };
+
+    new Phaser.Game(config);
+  </script>
+</body>
+</html>
